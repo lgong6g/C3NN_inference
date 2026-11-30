@@ -11,6 +11,7 @@ Output directory (default $PSCRATCH/C3NN/tensor_method/ring_tensors_fs{filter si
 
 The C3NN features with unit-norm boxcar annuli are then (src/ring_tensors.py)
     <C_n>_f = Z_n.mean(patches) @ prod_i b[f, tuples_n[:, i]]
+Training on them: train_tensor.py (sbikit).  This script needs torch only.
 
 Usage (one node, G GPUs):
   python precompute_ring_tensors.py --init                          # create files, self-check
@@ -30,16 +31,27 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-from C3NN_MDN_compressor import compute_valid_masks  # noqa: E402
-from C3NN_fast import annulus_kernels, classic_backbone  # noqa: E402
-from hyperparameters import hparams  # noqa: E402
-from ring_tensors import RingTensorBackbone, RingTensorPrecompute  # noqa: E402
-from stage1_utils import DATA, MAP_FILES, configure_hparams, open_maps  # noqa: E402
+from ring_tensors import (RingContraction, RingTensorPrecompute, annulus_kernels,  # noqa: E402
+                          correlator_means_from_maps, valid_anchor_masks)
+
+# Inputs; override the directory with $C3NN_DATA (e.g. for tests on synthetic data).
+DATA = os.environ.get("C3NN_DATA", "/pscratch/sd/l/lgong/C3NN_inference/data")
+MAP_FILES = {
+    "c3nn": "c3nn_training_maps_mmap_smoothed.npy",
+    "nle": "nle_training_maps_mmap_smoothed.npy",
+    "obs": "DES_Y3_mass_map/DES_Y3_real_obs_3patches_4zbins_512by512_smoothed.npy",
+}
 
 
 def default_z_dir(filter_size, order):
     return os.path.join(os.environ.get("PSCRATCH", "."), "C3NN", "tensor_method",
                         f"ring_tensors_fs{filter_size}_order{order}")
+
+
+def open_maps(name):
+    """Memory-mapped smoothed maps [N, n_maps, 4, H, W]; the observation gets N = 1."""
+    m = np.load(os.path.join(DATA, MAP_FILES[name]), mmap_mode="r")
+    return m[None] if m.ndim == 4 else m
 
 
 def z_path(out, name, n, patch_mean=False):
@@ -74,28 +86,22 @@ class Chunks(torch.utils.data.Dataset):
 
 
 def self_check(pre, valid, args, device):
-    """Contraction of Z against the classic map-level backbone with annulus filters, float64."""
-    hp = configure_hparams(hparams, in_channels=args.in_channels, num_filts=6, filter_size=args.filter_size,
-                           order=max(pre.orders))
+    """Contraction of Z against the map-level correlators (the classic C3NN operation) with the same
+    annulus filters, in float64 on two real samples."""
+    lo, hi, n_filts = min(pre.orders), max(pre.orders), 6
+    assert pre.orders == list(range(lo, hi + 1)), "self-check needs contiguous orders"
     maps = open_maps("c3nn")
     maps = torch.from_numpy(np.array(maps[[0, maps.shape[0] // 2]], dtype=np.float64)).to(device)
-    lo = min(pre.orders)
-    assert pre.orders == list(range(lo, max(pre.orders) + 1)), "self-check needs contiguous orders"
-    tb = RingTensorBackbone(hp, n_2pcf=0, min_order=lo).double().to(device)
-    bb = classic_backbone(hp, 0, "annulus").double().to(device)
+    ring = RingContraction(n_filts, hi, lo, args.filter_size, args.in_channels).double().to(device)
     with torch.no_grad():
-        bb.corr_conv.conv.weights.copy_(tb.corr_conv.conv.weights)
-        full = bb.corr_conv(maps.flatten(0, 1)).unflatten(0, maps.shape[:2])
-        ref = torch.stack([full[:, m][:, :, valid[m]].mean(-1) for m in range(maps.shape[1])], 1).mean(1)
-        ref = ref[:, (lo - 1) * hp.num_filts:]
+        ref = correlator_means_from_maps(maps, ring.filters(), valid, hi)[:, (lo - 1) * n_filts:]
         Z = pre(maps)
-        out = tb.features([z.mean(1) for z in Z])
-        out32 = tb.features([z.float().double().mean(1) for z in Z])
+        out = ring(torch.cat([z.mean(1) for z in Z], 1))
+        out32 = ring(torch.cat([z.float().double().mean(1) for z in Z], 1))
 
     def rel_err(o):
-        F_ = hp.num_filts
-        return [((o - ref)[:, n * F_:(n + 1) * F_].abs().max() / ref[:, n * F_:(n + 1) * F_].abs().max()).item()
-                for n in range(len(pre.orders))]
+        return [((o - ref)[:, n * n_filts:(n + 1) * n_filts].abs().max()
+                 / ref[:, n * n_filts:(n + 1) * n_filts].abs().max()).item() for n in range(len(pre.orders))]
 
     err, err32 = rel_err(out), rel_err(out32)
     print(f"self-check on real maps, max rel err of <C_n> (n = {pre.orders}):", " ".join(f"{e:.1e}" for e in err))
@@ -177,12 +183,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--z-dir", default=None, help="output directory (default: see above)")
     ap.add_argument("--sets", nargs="+", default=["obs", "c3nn", "nle"], choices=list(MAP_FILES))
-    ap.add_argument("--filter-size", type=int, default=hparams.filter_size)
+    ap.add_argument("--filter-size", type=int, default=15)
     ap.add_argument("--order", type=int, default=4, help="compute Z_1 .. Z_order")
     ap.add_argument("--orders", type=int, nargs="+", default=None, help="compute only these orders (overrides --order)")
     ap.add_argument("--patch-mean", action="store_true", help="store only the average over patches")
     ap.add_argument("--chunk", type=int, default=4096, help="anchors per accumulation step (memory)")
-    ap.add_argument("--in-channels", type=int, default=hparams.in_channels)
+    ap.add_argument("--in-channels", type=int, default=4)
     ap.add_argument("--batch", type=int, default=8, help="samples per GPU batch (float64; 8 needs ~29 GiB)")
     ap.add_argument("--init", action="store_true", help="create the output files and run the self-check")
     ap.add_argument("--nshards", type=int, default=1)
@@ -195,7 +201,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     rep = torch.from_numpy(np.array(open_maps("c3nn")[0, :, 0])).float()
-    valid = compute_valid_masks(rep, args.filter_size)
+    valid = valid_anchor_masks(rep, args.filter_size)
     pre = RingTensorPrecompute(valid, args.filter_size, args.in_channels, orders=orders, chunk=args.chunk).to(device)
     if args.init:
         init_output(out, pre, valid.to(device), args, device)

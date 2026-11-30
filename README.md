@@ -37,20 +37,31 @@ Set hyperparameters in [`hyperparameters.py`](hyperparameters.py).
 1. Run [`main.py`](main.py) when you want to train/evaluate a **single** configuration.
 2. Run [`hyperparams_optimization.py`](hyperparams_optimization.py) when you want to do **automated hyperparameter optimization** (Optuna loop over many trials).
 
-## Faster Stage 1: optimised backbone and tensor method
+## Tensor method: C3NN on precomputed ring tensors, with sbikit
 
-Two alternatives to `train_c3nn_ddp_2nodes.py` with the same compressor (`C3NN_MDN_Compressor`), loss, targets, train/validation split, checkpoint format and output files (`{tag}_compressor.pkl`, `{tag}_nle..._summaries.npy`, `{tag}_nle..._params.npy` for [`train_nle.py`](train_nle.py)). Hyperparameters come from [`hyperparameters.py`](hyperparameters.py); command-line options override them.
+A fast version of the two-stage pipeline (`train_c3nn_ddp_2nodes.py` → `train_nle.py` → MCMC) that never convolves the maps during training.
 
-1. **Optimised classic backbone** ([`src/C3NN_fast.py`](src/C3NN_fast.py), [`train_classic_fast.py`](train_classic_fast.py)): `C3NN_hybrid_highorder_fast` is a drop-in for `C3NN_hybrid_highorder` (same constructor, `set_valid_masks`, input and escnn filters, so checkpoints of either load into the other) that convolves only the tiles containing valid anchors. Same features to float rounding; on an A100 about 4x faster per sample with 3x less memory (order 4, 50 filters).
-   ```bash
-   torchrun --nproc_per_node=4 train_classic_fast.py [--basis escnn|annulus] [--resume] [--test]
-   ```
-2. **Tensor method** ([`src/ring_tensors.py`](src/ring_tensors.py)): with isotropic filters that are constant on annuli, the masked mean of each correlator C_n is a polynomial in the ring weights whose coefficients Z_n (ring-binned n-point tensors) depend only on the map. Z is computed once per map, and training then only contracts Z with the learned weights (~3 s per epoch on one GPU, against ~5 min on 8 GPUs for the classic code). Orders up to 4 are implemented.
-   ```bash
-   python precompute_ring_tensors.py --init                      # output files + self-check on real maps
-   srun -n 4 ... python precompute_ring_tensors.py --nshards 4   # Z for all maps (~40 min on 4 A100s)
-   python train_tensor.py [--resume] [--test]
-   ```
-   The tensor backbone's weights (`corr_conv.conv.weights`) work unchanged in `C3NN_hybrid_highorder_fast(hparams, basis="annulus")`, so a model trained on Z can also be applied to maps.
+With isotropic filters that are constant on annuli, the masked mean of each C3NN correlator C_n is a polynomial in the ring weights whose coefficients Z_n (ring-binned n-point tensors) depend only on the map. Z is computed once per map; training then only contracts Z with the learned weights (order 4: ~3 s per epoch on one GPU, against ~5 min on 8 GPUs for the map-level code). For annulus filters the features are identical to the map-level ones (`tests/`). Orders 3 to 5 are implemented.
 
-`--twopt inferred5|first5` selects the five MOPED 2PCF coefficients (see `src/stage1_utils.py`). Checks: `python -m pytest tests/`; [`benchmark_classic_vs_tensor.py`](benchmark_classic_vs_tensor.py) compares accuracy and speed on the real maps. Like the rest of the repo, these need escnn (on Python 3.13: `lie_learn` from its GitHub repository; `py3nj`, which needs a Fortran compiler, is optional). SLURM scripts for Perlmutter are in [`slurm/`](slurm/).
+Training, the likelihood, sampling and metrics use [sbikit](https://github.com/D-Gebauer/sbikit):
+
+| step | script | what it does |
+|---|---|---|
+| precompute | [`precompute_ring_tensors.py`](precompute_ring_tensors.py) | Z_n for every map (torch only) |
+| Stage 1 | [`train_tensor.py`](train_tensor.py) | `sbikit` `VMIMCompressor` with the network `c3nn_tensor`: contraction → FC → GELU → BatchNorm, 2PCF appended; trained on the MDN loss as before. The MDN is kept as the NPE. |
+| Stage 2 + posteriors | [`evaluate_fom.py`](evaluate_fom.py) | `sbikit.NLE` on the summaries, posteriors of the held-out test maps in one batched `torchemcee` ensemble under the CosmoGrid prior, 5D log figure of merit; the same for the compressor's own MDN posterior and for the 2PCF alone |
+
+```bash
+python precompute_ring_tensors.py --init                         # output files + self-check on real maps
+srun -n 4 ... python precompute_ring_tensors.py --nshards 4      # Z_1..Z_4 for all maps (~40 min on 4 A100s)
+srun -n 4 ... python precompute_ring_tensors.py --orders 5 --patch-mean --nshards 4    # Z_5 (~2 h), after --init
+python train_tensor.py --order 4 --num-filts 50 --patience 30 --lr-patience 10
+python evaluate_fom.py --compressor <model dir>/tensor_..._compressor.pt --label order4
+python evaluate_fom.py --twopcf-only --label 2pcf
+```
+
+- [`src/ring_tensors.py`](src/ring_tensors.py): the precompute, the contraction and the network `C3NNTensorNet` (torch only, no escnn).
+- [`src/c3nn_sbikit.py`](src/c3nn_sbikit.py): registers the network with sbikit; data loading (the Z files and the 2PCF side by side, read lazily), the splits by cosmology node, the CosmoGrid prior and the Stage-1 settings. `--twopt inferred5|first5` selects the five MOPED 2PCF coefficients.
+- Order 5 (61 GB of training data) trains from host memory (`--data-location host`, chosen automatically when the data do not fit on the GPU).
+- Requirements: `sbikit` (which brings `sbi` 0.27 and `torchemcee`). The scripts put the installed `sbi` ahead of the old copy in [`sbi/`](sbi/). Tests: `python -m pytest tests/` (the comparison with the classic code needs escnn).
+- SLURM scripts for Perlmutter are in [`slurm/`](slurm/).

@@ -1,4 +1,4 @@
-"""Tensor method: ring-binned n-point tensors Z and the backbone that contracts them.
+"""Tensor method for C3NN: ring-binned n-point tensors Z and the network that contracts them.
 
 With an isotropic filter that is piecewise constant on disjoint annuli,
     w_c(a) = b[c, j]  for round(|a|) = j,     label m = c * J + j,  M = C * J,
@@ -13,9 +13,15 @@ index tuple (M = 32: 32, 528, 5984, 52360, 376992 entries for n = 1..5).  Comput
 map (precompute_ring_tensors.py) replaces the convolutions over the maps in every
 training step; only the ring weights b are learned.
 
-  * RingTensorPrecompute  maps -> Z_n per patch for n <= 5 (no learnable parameters)
-  * RingTensorBackbone    Z -> the features of C3NN_hybrid_highorder with annulus filters
-  * load_patch_mean       Z files of the precompute -> patch-averaged arrays for training
+  * valid_anchor_masks          filter positions with >= 90 % of the footprint unmasked
+  * RingTensorPrecompute        maps -> Z_n per patch for n <= 5 (no learnable parameters)
+  * RingContraction             Z -> <C_n> for a bank of learnable annulus filters
+  * C3NNTensorNet               [Z_3 | .. | Z_order | 2PCF] -> summaries: the C3NN compression network
+  * correlator_means_from_maps  the same <C_n> computed on the maps (the classic C3NN operation; reference)
+  * load_patch_mean             Z files of the precompute -> patch-averaged arrays for training
+
+This module needs torch only (no escnn, no sbikit); src/c3nn_sbikit.py registers C3NNTensorNet
+as an sbikit network.
 
 Power sums of the items are p_k = sum_m b_m^k R_k[m] with the ring maps
 R_k[m] = conv(kappa_c^k, annulus_j), and C_n follows from Newton's identities:
@@ -33,9 +39,30 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from C3NN_fast import RingBasisConv, annulus_kernels
-
 MAX_ORDER = 5
+
+
+def annulus_kernels(filter_size: int) -> torch.Tensor:
+    """0/1 kernels [J, k, k], J = (k+1)/2: pixel a belongs to annulus j = round(|a|).
+
+    Pixels with round(|a|) > (k-1)/2 (the corners) belong to no annulus.
+    For k = 15 the annuli hold 1, 8, 12, 16, 32, 28, 40, 40 pixels.
+    """
+    p = (filter_size - 1) // 2
+    y, x = np.mgrid[-p:p + 1, -p:p + 1]
+    j = np.floor(np.sqrt(x**2 + y**2) + 0.5).astype(int)
+    return torch.from_numpy(np.stack([(j == r) for r in range(p + 1)]).astype(np.float64))
+
+
+def valid_anchor_masks(representative_maps: torch.Tensor, filter_size: int, threshold: float = 0.90) -> torch.Tensor:
+    """[n_maps, H, W] bool: positions where >= threshold of the filter footprint is unmasked.
+
+    representative_maps: [n_maps, H, W], zero pixels count as masked.  The same rule as
+    C3NN_MDN_compressor.compute_valid_masks (each cutout has its own fixed survey footprint).
+    """
+    binary = (representative_maps != 0).float().unsqueeze(1)
+    uniform = torch.ones(1, 1, filter_size, filter_size, device=representative_maps.device) / filter_size**2
+    return F.conv2d(binary, uniform, padding=(filter_size - 1) // 2)[:, 0] >= threshold
 
 
 def sorted_tuples(M: int, n: int) -> np.ndarray:
@@ -186,73 +213,126 @@ class RingTensorPrecompute(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Backbone
+# Network
 # ---------------------------------------------------------------------------
 
-class RingTensorBackbone(nn.Module):
-    """Tensor-method counterpart of C3NN_hybrid_highorder.
+class RingContraction(nn.Module):
+    """<C_n>_f for n = min_order..order from the ring tensors, for num_filts learnable annulus filters.
 
-    Input: a tuple (Z_min_order, ..., Z_order, twopcf) with Z_n [B, U_n] already averaged
-    over patches and twopcf [B, >= n_2pcf].  Output: [B, (order - min_order + 1) * num_filts
-    + n_2pcf], laid out like the classic backbone (C3 block, C4 block, ..., 2PCF).
+    The filters are `weights` [num_filts * M] (layout [filter, z-bin, annulus]) used through
+    b = |weights| / sqrt(pixels in the annulus), i.e. unit-norm boxcar annuli; `filters()`
+    gives them as images.
 
-    The filters are `corr_conv.conv`, a RingBasisConv with unit-norm boxcar annuli, i.e.
-    b = |weights| / sqrt(pixels in the annulus).  The same weights in
-    C3NN_hybrid_highorder_fast(hparams, basis='annulus') give the same features from the maps.
+    forward(z): z [B, U_min_order + .. + U_order] (the Z_n side by side, averaged over patches)
+    -> [B, (order - min_order + 1) * num_filts], laid out like the classic C3NN features
+    (the C_min_order block first).
     """
 
-    def __init__(self, hparams, n_2pcf: int = 17, min_order: int = 3):
+    def __init__(self, num_filts: int, order: int = 4, min_order: int = 3, filter_size: int = 15,
+                 in_channels: int = 4):
         super().__init__()
-        self.in_channels = hparams.in_channels
-        self.num_filts = hparams.num_filts
-        self.filter_size = hparams.filter_size
-        self.order = hparams.order
-        self.n_2pcf = n_2pcf
-        self.min_order = min_order
-
-        K = annulus_kernels(self.filter_size)
+        if not 1 <= min_order <= order <= MAX_ORDER:
+            raise ValueError(f"need 1 <= min_order <= order <= {MAX_ORDER}, got {min_order}, {order}")
+        self.num_filts, self.order, self.min_order = num_filts, order, min_order
+        self.filter_size, self.in_channels = filter_size, in_channels
+        K = annulus_kernels(filter_size)
         self.J = K.shape[0]
-        self.M = self.in_channels * self.J
-        self.highorder_dim = (self.order - min_order + 1) * self.num_filts
-        self.output_dim = self.highorder_dim + n_2pcf
-
-        self.corr_conv = nn.Module()
-        self.corr_conv.conv = RingBasisConv(self.in_channels, self.num_filts, self.filter_size, basis="annulus")
-        ring_norm = (1.0 / K.flatten(1).sum(1).sqrt()).repeat(self.in_channels).float()
-        self.register_buffer("ring_norm", ring_norm, persistent=False)
-        for n in range(min_order, self.order + 1):
+        self.M = in_channels * self.J
+        self.orders = list(range(min_order, order + 1))
+        self.sizes = [n_unique(self.M, n) for n in self.orders]
+        self.n_in, self.n_out = sum(self.sizes), len(self.orders) * num_filts
+        self.register_buffer("ring_norm", (1.0 / K.flatten(1).sum(1).sqrt()).repeat(in_channels).float(),
+                             persistent=False)
+        for n in self.orders:
             self.register_buffer(f"tuples_{n}", torch.from_numpy(sorted_tuples(self.M, n)), persistent=False)
+        # variance 1 / M, as escnn's generalised He initialisation of the corresponding R2Conv
+        self.weights = nn.Parameter(torch.randn(num_filts * self.M) / np.sqrt(self.M))
 
-        # Replaced by nn.Identity() inside C3NN_MDN_Compressor, as for the classic backbone.
-        self.bn = nn.BatchNorm1d(self.highorder_dim, affine=False, eps=1e-5, dtype=torch.float32)
-        self._bn_ready = False
+    def ring_weights(self):
+        """b [num_filts, M]."""
+        return self.weights.view(self.num_filts, self.M).abs() * self.ring_norm.to(self.weights.dtype)
 
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # checkpoints written before 2026-11-30 stored the weights as `weights` (+ `ring_norm`)
-        old = prefix + "weights"
-        if old in state_dict:
-            state_dict[prefix + "corr_conv.conv.weights"] = state_dict.pop(old)
-            state_dict.setdefault(prefix + "corr_conv.conv.basis", self.corr_conv.conv.basis.clone())
-            state_dict.pop(prefix + "ring_norm", None)
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+    def filters(self):
+        """The filters as images [num_filts, in_channels, k, k] (non-negative, isotropic)."""
+        K = annulus_kernels(self.filter_size).to(self.weights)
+        return torch.einsum("fcj,jyx->fcyx", self.ring_weights().view(self.num_filts, self.in_channels, self.J), K)
 
     def monomials(self, n):
         """Phi_n [num_filts, U_n]: products of b over each sorted index tuple."""
-        w = self.corr_conv.conv.weights
-        b = w.view(self.num_filts, self.M).abs() * self.ring_norm.to(w.dtype)
-        return b[:, getattr(self, f"tuples_{n}")].prod(-1)
+        return self.ring_weights()[:, getattr(self, f"tuples_{n}")].prod(-1)
 
-    def features(self, Z):
-        """[Z_min_order, ..., Z_order] -> [B, highorder_dim] (no BatchNorm)."""
-        return torch.cat([z @ self.monomials(n).T for n, z in zip(range(self.min_order, self.order + 1), Z)], dim=1)
+    def forward(self, z):
+        if z.shape[1] != self.n_in:
+            raise ValueError(f"expected {self.n_in} columns (Z_{self.orders[0]}..Z_{self.orders[-1]}: {self.sizes}), "
+                             f"got {z.shape[1]}")
+        return torch.cat([zn @ self.monomials(n).T for n, zn in zip(self.orders, z.split(self.sizes, dim=1))], dim=1)
 
-    def forward(self, x, chop: bool = False):
-        *Z, twopcf = x
-        highorder = self.features(Z)
-        if self._bn_ready and not chop:
-            highorder = self.bn(highorder)
-        self._bn_ready = True
-        return torch.cat((highorder, twopcf[:, :self.n_2pcf].to(highorder.dtype)), dim=1)
+
+class C3NNTensorNet(nn.Module):
+    """The C3NN compression network on ring tensors.
+
+    Input [B, U_3 + .. + U_order + n_2pcf]: the patch-averaged Z_n side by side, then the
+    compressed 2PCF.  As in C3NN_MDN_Compressor:
+      compression="separate"  summaries = [BatchNorm(GELU(Linear(<C_3..C_order>))) | 2PCF],
+                              n_out = compressed dimension + n_2pcf
+      compression="joint"     summaries = BatchNorm(GELU(Linear([<C_3..C_order> | 2PCF]))),
+                              n_out = compressed dimension
+    """
+
+    def __init__(self, n_out: int, num_filts: int = 50, order: int = 4, filter_size: int = 15, in_channels: int = 4,
+                 n_2pcf: int = 5, compression: str = "separate", min_order: int = 3):
+        super().__init__()
+        if compression not in ("separate", "joint"):
+            raise ValueError(f"compression must be 'separate' or 'joint', got {compression!r}")
+        self.contraction = RingContraction(num_filts, order, min_order, filter_size, in_channels)
+        self.n_2pcf, self.compression = n_2pcf, compression
+        self.n_in = self.contraction.n_in + n_2pcf
+        compressed = n_out - n_2pcf if compression == "separate" else n_out
+        if compressed < 1:
+            raise ValueError(f"n_out = {n_out} leaves no compressed high-order summaries next to {n_2pcf} 2PCF ones")
+        self.fc_compress = nn.Linear(self.contraction.n_out + (n_2pcf if compression == "joint" else 0), compressed)
+        self.activation = nn.GELU()
+        self.bn_compress = nn.BatchNorm1d(compressed, affine=False, eps=1e-5)
+
+    def features(self, x):
+        """<C_min_order .. C_order> per filter, [B, n_orders * num_filts]."""
+        return self.contraction(x[:, :self.contraction.n_in])
+
+    def forward(self, x):
+        if x.shape[1] != self.n_in:
+            raise ValueError(f"expected {self.n_in} columns ({self.contraction.n_in} of Z + {self.n_2pcf} 2PCF), "
+                             f"got {x.shape[1]}")
+        highorder, twopcf = self.features(x), x[:, self.contraction.n_in:]
+        if self.compression == "joint":
+            return self.bn_compress(self.activation(self.fc_compress(torch.cat((highorder, twopcf), dim=1))))
+        return torch.cat((self.bn_compress(self.activation(self.fc_compress(highorder))), twopcf), dim=1)
+
+
+def correlator_means_from_maps(maps, filters, valid_masks, order: int):
+    """<C_1 .. C_order> computed on the maps, [B, order * num_filts]: the classic C3NN operation.
+
+    maps [B, n_maps, C, H, W]; filters [num_filts, C, k, k] (their absolute value is used);
+    valid_masks [n_maps, H, W].  Convolution of the powers of the map, Newton's identities at
+    every position, mean over the valid anchors of each patch, mean over patches.  The reference
+    for RingTensorPrecompute + RingContraction (tests, self-check of the precompute).
+    """
+    B, n_maps, C, H, W = maps.shape
+    w, x = filters.abs().to(maps), maps.reshape(B * n_maps, C, H, W)
+    pad = (filters.shape[-1] - 1) // 2
+    p, x_pow, w_pow = [], x, w
+    for k in range(order):
+        p.append(F.conv2d(x_pow, w_pow, padding=pad))
+        if k < order - 1:
+            x_pow, w_pow = x_pow * x, w_pow * w
+    corrs = [None]
+    for n in range(1, order + 1):
+        Cn = p[n - 1] * (1.0 if n % 2 else -1.0)
+        for k in range(1, n):
+            Cn = Cn + p[k - 1] * corrs[n - k] * (1.0 if k % 2 else -1.0)
+        corrs.append(Cn / n)
+    out = torch.cat(corrs[1:], dim=1).reshape(B, n_maps, -1, H * W)
+    valid = valid_masks.reshape(n_maps, H * W)
+    return torch.stack([out[:, m][:, :, valid[m]].mean(-1) for m in range(n_maps)], dim=1).mean(1)
 
 
 # ---------------------------------------------------------------------------
@@ -288,11 +368,3 @@ def load_patch_mean(z_dirs, name, n, limit=None):
             os.replace(cache + ".tmp.npy", cache)
         return out
     raise FileNotFoundError(f"no Z{n} for {name} in {z_dirs}")
-
-
-def to_device_chunked(z, device, rows=2000):
-    """Copy a (memory-mapped) array [N, U] to a float32 tensor on `device` without a full host copy."""
-    out = torch.empty(z.shape, dtype=torch.float32, device=device)
-    for a in range(0, z.shape[0], rows):
-        out[a:a + rows] = torch.from_numpy(np.ascontiguousarray(z[a:a + rows], dtype=np.float32))
-    return out

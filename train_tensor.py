@@ -1,284 +1,116 @@
-"""Stage 1 with the tensor method: train the C3NN + MDN-VMIM compressor on precomputed ring tensors.
+"""Stage 1 of the tensor-method C3NN with sbikit: train the compression network on ring tensors.
 
-Counterpart of train_c3nn_ddp_2nodes.py with the same head, loss, targets, train/validation
-split (last 20 % = validation), optimiser, scheduler, early stopping, checkpoint format and
-output files.  Only the backbone differs: RingTensorBackbone contracts the ring tensors Z
-written by precompute_ring_tensors.py with the ring weights, instead of convolving the maps
-(the filters are boxcar annuli instead of escnn's smooth rings).  One GPU, all Z in VRAM
-(orders 3 + 4: 6 GiB for 28k training samples), ~3 s per epoch on an A100.
+The data vectors are [Z_3 | .. | Z_order | 2PCF] (precompute_ring_tensors.py); the network is
+ring_tensors.C3NNTensorNet inside an sbikit VMIMCompressor, i.e. trained on -log q(theta | summary)
+of a mixture density network, as train_c3nn_ddp_2nodes.py does for the map-level C3NN (same
+head, optimiser, gradient clipping and train/validation split; see c3nn_sbikit.vmim_config).
+The MDN is kept as the neural posterior estimate.
 
-Outputs:
-  {model_dir}/{tag}{suffix}_compressor.pkl            -- cloudpickle of the final compressor
-  {model_dir}/{tag}_nle{suffix}_summaries.npy         -- float32 [N_nle, summary dim]
-  {model_dir}/{tag}_nle{suffix}_params.npy            -- float32 [N_nle, n_params]
-  {model_dir}/{tag}{suffix}_history.json              -- losses and timings per epoch
-  {model_dir}/checkpoints/{tag}{suffix}/c3nn_epoch_{NNNN}.pt
+Outputs in --model-dir:
+  {tag}_compressor.pt        sbikit checkpoint (sk.load after `import c3nn_sbikit`)
+  {tag}_nle_summaries.npy    float32 [N_nle, summary dim], for the likelihood stage (evaluate_fom.py, train_nle.py)
+  {tag}_nle_params.npy       float32 [N_nle, 5]
+  {tag}_history.json         settings and losses per epoch
 
-Usage:
-    python train_tensor.py [--num-filts 50 --lr 1e-4] [--resume] [--test]
-Hyperparameters default to hyperparameters.py; the options override them.
+    python train_tensor.py --order 4 --num-filts 50 [--test]
 """
 import argparse
-import datetime
 import json
 import os
-import random
 import sys
 import time
 
-import cloudpickle as cpk
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.optim as optim
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# the repo root holds an old vendored sbi (0.21); sbikit needs the installed one
+sys.path = [p for p in sys.path if os.path.abspath(p or ".") != _HERE] + [_HERE]
+sys.path.insert(0, os.path.join(_HERE, "src"))
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-from C3NN_MDN_compressor import mdn_nll_loss  # noqa: E402
-from hyperparameters import hparams  # noqa: E402
-from precompute_ring_tensors import default_z_dir  # noqa: E402
-from ring_tensors import MAX_ORDER, RingTensorBackbone, load_patch_mean, to_device_chunked  # noqa: E402
-from stage1_utils import (N_2PCF, TWOPT_FILES, build_compressor, configure_hparams, load_checkpoint,  # noqa: E402
-                          load_targets, mode_suffix, save_checkpoint)
+import numpy as np  # noqa: E402
+import sbikit as sk  # noqa: E402
+import torch  # noqa: E402
+from sbikit.compress import VMIMCompressor  # noqa: E402
+
+import c3nn_sbikit as c3  # noqa: E402
 
 
-# ---------------------------------------------------------------------------
-# Stage 1 training
-# ---------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--order", type=int, default=4, help="highest correlator order (3..5)")
+    ap.add_argument("--num-filts", type=int, default=50)
+    ap.add_argument("--filter-size", type=int, default=15)
+    ap.add_argument("--out-dim", type=int, default=10, help="compressed high-order summaries")
+    ap.add_argument("--compression-mode", choices=["separate", "joint"], default="separate",
+                    help="as in train_c3nn_ddp_2nodes.py: 2PCF appended after ('separate') or inside the FC layer")
+    ap.add_argument("--twopt", choices=list(c3.TWOPT_FILES), default="inferred5")
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--batch-size", type=int, default=64)
+    ap.add_argument("--max-epochs", type=int, default=1000)
+    ap.add_argument("--patience", type=int, default=30, help="early-stopping patience in epochs")
+    ap.add_argument("--lr-patience", type=int, default=10, help="epochs without improvement before the LR is halved")
+    ap.add_argument("--mdn-components", type=int, default=8)
+    ap.add_argument("--seed", type=int, default=1750)
+    ap.add_argument("--data-location", choices=["auto", "device", "host"], default="auto",
+                    help="sbikit NetConfig.data_location; auto: 'host' if the training set exceeds 40 %% of the GPU")
+    ap.add_argument("--in-memory", action="store_true", help="read the ring tensors into RAM instead of memory-mapping")
+    ap.add_argument("--z-dir", nargs="+", default=None, help="precompute directories, searched in order")
+    ap.add_argument("--model-dir", default=os.path.join(os.environ.get("PSCRATCH", "."), "C3NN", "tensor_method",
+                                                        "sbikit_models"))
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("-t", "--test", action="store_true", help="smoke test: 3 epochs on the first 3200 rows")
+    ap.add_argument("--verbose", action="store_true", help="log every epoch")
+    args = ap.parse_args()
+    t0 = time.time()
+    device = sk.resolve_device(args.device)
+    torch.backends.cuda.matmul.allow_tf32 = False       # the contraction needs full float32
 
-def train_tensor(
-    hparams,
-    ring_tensors,
-    training_parameters: np.ndarray,
-    training_2pt: np.ndarray,
-    checkpoint_dir: str,
-    n_components: int = 8,
-    max_epochs: int = 300,
-    early_stop_patience: int = 10,
-    checkpoint_every: int = 20,
-    resume: bool = False,
-    verbose: bool = True,
-    test: bool = False,
-    compression_mode: str = "separate",
-    batch_size: int = 64,
-    device: str = "cuda",
-    lr_patience: int = 20,
-):
-    """Train RingTensorBackbone + MDN-VMIM compressor (arguments as train_c3nn_ddp_2nodes.train_c3nn_ddp).
+    orders = list(range(3, args.order + 1))
+    x, theta, node = c3.load_set("c3nn", orders, args.twopt, args.z_dir, args.in_memory)
+    tr, va = c3.stage1_split(node)
+    if args.test:
+        tr, va = tr[tr < 3200], va[va < 3200]
+        va = va if len(va) else tr[-200:]
+    location = args.data_location
+    if location == "auto":
+        gpu = torch.cuda.get_device_properties(device).total_memory if device.startswith("cuda") else float("inf")
+        location = "host" if 4.0 * x.shape[1] * (len(tr) + len(va)) > 0.4 * gpu else "device"
+    cfg = c3.vmim_config(args.order, args.num_filts, args.filter_size, args.compression_mode, args.lr,
+                         args.batch_size, args.patience, args.lr_patience, 3 if args.test else args.max_epochs,
+                         args.mdn_components, data_location=location)
+    n_out = c3.n_summaries(args.out_dim, args.compression_mode)
+    tag = (f"tensor_order{args.order}_filters{args.num_filts}_size{args.filter_size}_outdim{args.out_dim}"
+           f"_{args.compression_mode}_lr{args.lr:.0e}_bs{args.batch_size}_pat{args.patience}_lrpat{args.lr_patience}"
+           f"_2pcf-{args.twopt}_seed{args.seed}")
+    model_dir = os.path.join(args.model_dir, "codetesting") if args.test else args.model_dir
+    os.makedirs(model_dir, exist_ok=True)
+    print(f"{tag}\n  {len(tr)} train / {len(va)} validation rows, {x.shape[1]} columns "
+          f"({4 * x.shape[1] * (len(tr) + len(va)) / 2**30:.1f} GiB), data on the {location}, device {device}",
+          flush=True)
 
-    ring_tensors: [Z_3, ..., Z_order], each [N, U_n] averaged over patches (load_patch_mean).
-    lr_patience: ReduceLROnPlateau patience (20 in train_c3nn_ddp; the LR is only ever reduced
-    if it is smaller than early_stop_patience).
-    Returns (compressor with the best weights, frozen, on CPU; best validation NLL; history).
-    """
-    device = torch.device(device)
-    N = len(training_parameters)
-    n_val = max(1, int(0.2 * N))
-    n_tr = N - n_val
-    Z = [to_device_chunked(z[:N], device) for z in ring_tensors]
-    theta = torch.as_tensor(training_parameters, dtype=torch.float32, device=device)
-    c2 = torch.as_tensor(training_2pt, dtype=torch.float32, device=device)
+    lrs = []
+    vmim = VMIMCompressor(n_out, cfg, device=device, seed=args.seed)
+    if location == "device":            # sbikit copies the two sets to the device: read them once
+        fit_args = (np.asarray(x[tr], dtype=np.float32), theta[tr], np.asarray(x[va], dtype=np.float32), theta[va])
+    else:
+        fit_args = (sk.LazyRows(x, tr), theta[tr], sk.LazyRows(x, va), theta[va])
+    best = vmim.fit(*fit_args, callback=lambda info: lrs.append(info["lr"]), verbose=args.verbose)
+    del fit_args
+    epochs = len(vmim.history)
+    print(f"Stage 1 complete: best validation loss {best:.4f} (epoch {int(np.argmin(vmim.history))} of {epochs}), "
+          f"final LR {lrs[-1]:.1e}, {(time.time() - t0) / 60:.1f} min", flush=True)
 
-    backbone = RingTensorBackbone(hparams, n_2pcf=N_2PCF)
-    compressor = build_compressor(backbone, hparams, theta.shape[1], n_components, compression_mode).to(device)
-    optimizer = optim.Adam(compressor.parameters(), lr=hparams.learning_rate)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=lr_patience)
+    x_nle, theta_nle, _ = c3.load_set("nle", orders, args.twopt, args.z_dir)
+    rows = slice(0, 3200) if args.test else slice(None)
+    summaries = vmim(x_nle[rows] if args.test else x_nle)
+    base = os.path.join(model_dir, tag)
+    sk.save(vmim, base + "_compressor.pt", meta={"args": vars(args), "z_dirs": args.z_dir or c3.default_z_dirs()})
+    np.save(base + "_nle_summaries.npy", summaries)
+    np.save(base + "_nle_params.npy", theta_nle[rows].astype(np.float32))
+    with open(base + "_history.json", "w") as fh:
+        json.dump({"args": vars(args), "config": cfg, "best_val_loss": best, "val_loss": vmim.history,
+                   "train_loss": vmim.train_history, "lr": lrs, "seconds": time.time() - t0}, fh, indent=1)
+    print(f"Compressor  -> {base}_compressor.pt\nNLE summaries {summaries.shape} -> {base}_nle_summaries.npy\n"
+          f"Stage 1 finished in {(time.time() - t0) / 60:.1f} min", flush=True)
 
-    start_epoch, best_val_loss, best_state, patience_ctr, history = 0, float("inf"), None, 0, []
-    if resume:
-        restored = load_checkpoint(checkpoint_dir, compressor, optimizer, scheduler, device)
-        if restored is None:
-            print("--resume requested but no checkpoint found; starting fresh.")
-        else:
-            path, start_epoch, best_val_loss, best_state, patience_ctr, history = restored
-            print(f"Resumed from checkpoint: {path}  (epoch {start_epoch})")
-    if verbose:
-        print(f"{n_tr} train / {n_val} val samples, Z in memory: "
-              f"{sum(z.numel() for z in Z) * 4 / 2**30:.1f} GiB, batch {batch_size}", flush=True)
-
-    def inputs(idx):
-        return (*[z[idx] for z in Z], c2[idx])
-
-    n_epochs = 3 if test else max_epochs
-    for epoch in range(start_epoch, n_epochs):
-        t0 = time.time()
-        compressor.train()
-        perm = torch.randperm(n_tr, device=device)
-        epoch_loss, n_batches = 0.0, 0
-        for a in range(0, n_tr - batch_size + 1, batch_size):       # the ragged last batch is dropped
-            idx = perm[a:a + batch_size]
-            optimizer.zero_grad(set_to_none=True)
-            loss = mdn_nll_loss(*compressor(inputs(idx)), theta[idx])
-            loss.backward()
-            nn.utils.clip_grad_norm_(compressor.parameters(), max_norm=5.0)
-            optimizer.step()
-            epoch_loss += loss.item()
-            n_batches += 1
-
-        compressor.eval()
-        with torch.no_grad():       # mean over validation batches, as in train_c3nn_ddp
-            val_losses = []
-            for a in range(n_tr, N, batch_size):
-                idx = torch.arange(a, min(a + batch_size, N), device=device)
-                val_losses.append(mdn_nll_loss(*compressor(inputs(idx)), theta[idx]).item())
-        val_loss = float(np.mean(val_losses))
-        scheduler.step(val_loss)
-
-        avg_train = epoch_loss / max(1, n_batches)
-        history.append({"epoch": epoch, "train_nll": avg_train, "val_nll": val_loss,
-                        "t_epoch_s": time.time() - t0, "lr": optimizer.param_groups[0]["lr"]})
-        if verbose and (epoch % 10 == 0 or epoch < 5):
-            print(f"Stage 1 | Epoch {epoch:4d} | train NLL {avg_train:.4f} | val NLL {val_loss:.4f} | "
-                  f"{history[-1]['t_epoch_s']:.2f} s", flush=True)
-
-        stop = False
-        if not np.isfinite(val_loss):
-            print(f"Stage 1: non-finite validation loss at epoch {epoch}, stopping")
-            stop = True
-        elif val_loss < best_val_loss:
-            best_val_loss, patience_ctr = val_loss, 0
-            best_state = {k: v.detach().cpu().clone() for k, v in compressor.state_dict().items()}
-        else:
-            patience_ctr += 1
-            if patience_ctr >= early_stop_patience and not test:
-                if verbose:
-                    print(f"Stage 1: early stopping at epoch {epoch} (best val NLL {best_val_loss:.4f})")
-                stop = True
-        if stop or (epoch + 1) % checkpoint_every == 0:
-            save_checkpoint(checkpoint_dir, epoch, compressor, optimizer, scheduler, best_val_loss, best_state,
-                            patience_ctr, history)
-        if stop:
-            break
-
-    if best_state is not None:
-        compressor.load_state_dict(best_state)
-    if verbose:
-        print(f"Stage 1 complete. Best val NLL: {best_val_loss:.4f}")
-    for p in compressor.parameters():
-        p.requires_grad_(False)
-    compressor.eval()
-    return compressor.cpu(), best_val_loss, history
-
-
-def extract_summaries(compressor, ring_tensors, compressed_2pt, batch_size=1024, device="cuda"):
-    """Compressed summaries T(x) [N, summary dim] (float32) for patch-averaged Z and 2PCF."""
-    compressor = compressor.to(device).eval()
-    N = len(compressed_2pt)
-    out = []
-    with torch.no_grad():
-        for a in range(0, N, batch_size):
-            x = (*[torch.as_tensor(np.ascontiguousarray(z[a:a + batch_size]), dtype=torch.float32, device=device)
-                   for z in ring_tensors],
-                 torch.as_tensor(compressed_2pt[a:a + batch_size], dtype=torch.float32, device=device))
-            out.append(compressor.compress(x).float().cpu())
-    compressor.cpu()
-    return torch.cat(out).numpy()
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("-t", "--test", action="store_true", help="Smoke-test mode (3 epochs, first 3200 samples)")
-    parser.add_argument("--resume", action="store_true", help="Resume training from the latest checkpoint")
-    parser.add_argument("--mdn-components", type=int, default=8, help="MDN Gaussian components (default: 8)")
-    parser.add_argument("--compression-mode", choices=["joint", "separate"], default="separate",
-                        help="as in train_c3nn_ddp_2nodes.py")
-    parser.add_argument("--twopt", choices=list(TWOPT_FILES), default="inferred5",
-                        help="which 5 MOPED 2PCF coefficients (see stage1_utils.TWOPT_FILES)")
-    parser.add_argument("--num-filts", type=int, default=None, help="override hparams.num_filts")
-    parser.add_argument("--order", type=int, default=None, help=f"override hparams.order (<= {MAX_ORDER})")
-    parser.add_argument("--filter-size", type=int, default=None, help="override hparams.filter_size")
-    parser.add_argument("--out-dim", type=int, default=None, help="override hparams.out_dim")
-    parser.add_argument("--lr", type=float, default=None, help="override hparams.learning_rate")
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--max-epochs", type=int, default=300)
-    parser.add_argument("--patience", type=int, default=10, help="early-stopping patience in epochs")
-    parser.add_argument("--lr-patience", type=int, default=20,
-                        help="ReduceLROnPlateau patience in epochs (halves the LR; only acts if < --patience)")
-    parser.add_argument("--checkpoint-every", type=int, default=20)
-    parser.add_argument("--seed", type=int, default=1750)
-    parser.add_argument("--z-dir", nargs="+", default=None,
-                        help="precompute directories, searched in order (default: the fs{filter size}_order4 and "
-                             "_order5 directories of precompute_ring_tensors.py)")
-    parser.add_argument("--model-dir", default=os.path.join(os.environ.get("PSCRATCH", "."), "C3NN", "tensor_method",
-                                                            "C3NN_Models"))
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    args = parser.parse_args()
-
-    hp = configure_hparams(hparams, num_filts=args.num_filts, order=args.order, filter_size=args.filter_size,
-                           out_dim=args.out_dim, learning_rate=args.lr, c3nn_batch_size=args.batch_size,
-                           model="tensor")
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    random.seed(args.seed)
-    torch.backends.cuda.matmul.allow_tf32 = False     # the contraction needs full float32
-
-    z_dir = args.z_dir or [default_z_dir(hp.filter_size, 4), default_z_dir(hp.filter_size, 5)]
-    model_dir = os.path.join(args.model_dir, "codetesting") if args.test else args.model_dir
-    tag = f"{hp.name_model()}_outdim_{hp.out_dim}_bs_{args.batch_size}_pat_{args.patience}_lrpat_{args.lr_patience}" \
-          f"_seed_{args.seed}_2pcf_{args.twopt}_tensor_stage1"
-    suffix = mode_suffix(args.compression_mode)
-    checkpoint_dir = os.path.join(model_dir, "checkpoints", tag + suffix)
-    limit = 3200 if args.test else None
-    orders = range(3, hp.order + 1)
-    time_ini = time.time()
-
-    print("Loading ring tensors ...")
-    c3nn_params, c3nn_2pt = load_targets("c3nn", args.twopt)
-    c3nn_Z = [load_patch_mean(z_dir, "c3nn", n, limit) for n in orders]
-    c3nn_params, c3nn_2pt = c3nn_params[:limit], c3nn_2pt[:limit]
-
-    print("=" * 60)
-    print(f"STAGE 1: tensor method + MDN-VMIM  [{args.device}]")
-    print(f"  Compression mode : {args.compression_mode}")
-    print(f"  Ring tensors     : {z_dir}")
-    print("=" * 60)
-    compressor, best_val_loss, history = train_tensor(
-        hparams=hp,
-        ring_tensors=c3nn_Z,
-        training_parameters=c3nn_params,
-        training_2pt=c3nn_2pt,
-        checkpoint_dir=checkpoint_dir,
-        n_components=args.mdn_components,
-        max_epochs=args.max_epochs,
-        early_stop_patience=args.patience,
-        checkpoint_every=args.checkpoint_every,
-        resume=args.resume,
-        test=args.test,
-        compression_mode=args.compression_mode,
-        batch_size=args.batch_size,
-        device=args.device,
-        lr_patience=args.lr_patience,
-    )
-    del c3nn_Z
-
-    print("=" * 60)
-    print("Extracting NLE training summaries ...")
-    print("=" * 60)
-    nle_params, nle_2pt = load_targets("nle", args.twopt)
-    nle_params, nle_2pt = nle_params[:limit], nle_2pt[:limit]
-    nle_Z = [load_patch_mean(z_dir, "nle", n, limit) for n in orders]
-    summaries = extract_summaries(compressor, nle_Z, nle_2pt, device=args.device)
-    print(f"Summaries extracted. Shape: {summaries.shape}")
-
-    if hp.save:
-        os.makedirs(model_dir, exist_ok=True)
-        compressor_path = os.path.join(model_dir, f"{tag}{suffix}_compressor.pkl")
-        with open(compressor_path, "wb") as fh:
-            cpk.dump(compressor, fh)
-        summaries_path = os.path.join(model_dir, f"{tag}_nle{suffix}_summaries.npy")
-        params_path = os.path.join(model_dir, f"{tag}_nle{suffix}_params.npy")
-        np.save(summaries_path, summaries)
-        np.save(params_path, nle_params.astype(np.float32))
-        with open(os.path.join(model_dir, f"{tag}{suffix}_history.json"), "w") as fh:
-            json.dump({"args": vars(args), "z_dir": z_dir, "best_val_nll": best_val_loss, "history": history},
-                      fh, indent=1)
-        print(f"Compressor saved  → {compressor_path}")
-        print(f"NLE summaries     → {summaries_path}")
-        print(f"NLE params        → {params_path}")
-        print("Pass these paths to train_nle.py via --summaries and --params.")
-    else:
-        print("hparams.save=False — skipping file output.")
-    print(f"Stage 1 finished. Elapsed: {datetime.timedelta(seconds=time.time() - time_ini)}")
+    main()
