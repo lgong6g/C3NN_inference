@@ -1,7 +1,8 @@
 """Equivalence and API checks on small random maps (CPU, float64 unless noted).
 
-  * C3NN_hybrid_highorder_fast == classic C3NN_hybrid_highorder (same filters), for the
-    classic 5-channel input and the (maps, 2pcf) tuple, with and without valid masks
+  * C3NN_hybrid_highorder_fast == classic C3NN_hybrid_highorder with the classic state dict
+    loaded strictly (escnn and annulus filters), for the classic 5-channel input and the
+    (maps, 2pcf) tuple, with and without valid masks
   * RingTensorBackbone(Z) == classic backbone with unit-norm annulus filters, incl. gradients
   * Z_3 against a brute-force sum over distinct (z-bin, pixel) triples
   * weights trained with the tensor method give the same features from the maps
@@ -20,11 +21,8 @@ import torch
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, ROOT)
-from escnn_compat import classic_backbone, ensure_importable  # noqa: E402
-
-ensure_importable()
 from C3NN_MDN_compressor import compute_valid_masks  # noqa: E402
-from C3NN_fast import C3NN_hybrid_highorder_fast, annulus_kernels  # noqa: E402
+from C3NN_fast import C3NN_hybrid_highorder_fast, annulus_kernels, classic_backbone  # noqa: E402
 from hyperparameters import hparams  # noqa: E402
 from ring_tensors import RingTensorBackbone, RingTensorPrecompute, n_unique, sorted_tuples  # noqa: E402
 from stage1_utils import build_compressor, configure_hparams  # noqa: E402
@@ -77,12 +75,15 @@ def rel(a, b):
 
 
 @pytest.mark.parametrize("fs,order,n_filts", CASES)
-@pytest.mark.parametrize("tile", [16, 32, 64])
-def test_fast_equals_classic(fs, order, n_filts, tile):
+@pytest.mark.parametrize("basis", ["escnn", "annulus"])
+@pytest.mark.parametrize("tile", [16, 64])
+def test_fast_equals_classic(fs, order, n_filts, basis, tile):
     hp, maps, valid, twopcf = make(fs, order, n_filts)
-    basis = "escnn" if fs == 15 else "annulus"
+    cb = classic_backbone(hp, N2, basis).double()
+    cb.set_valid_masks(valid)
+    cb.bn = torch.nn.Identity()
     fb = fast(hp, valid, basis, tile)
-    cb = classic(hp, valid, fb.corr_conv.conv.weights.detach(), basis)
+    fb.load_state_dict(cb.state_dict())          # classic checkpoints load unchanged (strict)
     x5 = five_channel(maps, twopcf)
     ref = cb(x5)
     out_tuple, out_5ch = fb((maps, twopcf)), fb(x5)
@@ -170,6 +171,17 @@ def test_compressor_dimensions(mode):
         pi, mu, ls = model(x)
         assert pi.shape == (2, 8) and mu.shape == ls.shape == (2, 8, 5)
         assert model.compress(x).shape == (2, dim)
+
+
+def test_old_fast_checkpoint_keys():
+    """Fast-backbone checkpoints of 2026-11-26 (escnn stand-in with a `basis` buffer) still load."""
+    hp, maps, valid, twopcf = make(15, 4, 4)
+    ref = fast(hp, valid, "escnn")
+    old = {k: v for k, v in ref.state_dict().items() if "_basisexpansion" not in k and not k.endswith("conv.filter")}
+    old["corr_conv.conv.basis"] = torch.zeros(8, 15, 15)
+    fb = fast(hp, valid, "escnn")
+    fb.load_state_dict(old)
+    assert rel(fb((maps, twopcf)), ref((maps, twopcf))) == 0
 
 
 def test_old_tensor_checkpoint_keys():

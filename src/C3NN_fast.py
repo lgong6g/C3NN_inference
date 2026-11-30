@@ -8,21 +8,20 @@ at the valid anchors, and the convolution only on tiles that contain one.
 On an A100 this is 4x faster per sample and needs 3x less memory (order 4, 50 filters).
 
   * C3NN_hybrid_highorder_fast  drop-in for C3NN_hybrid_highorder (same constructor,
-                                set_valid_masks, input, output, filter parameters)
-  * RingBasisConv               escnn-free stand-in for the SO(2) trivial -> trivial R2Conv
+                                set_valid_masks, input, output and escnn filters: state
+                                dicts and checkpoints are interchangeable)
+  * RingBasisConv               isotropic filters on boxcar annuli (the tensor method's model)
   * annulus_kernels             the 0/1 annuli of the tensor method (ring_tensors.py)
   * ValidTiles                  tile bookkeeping for fixed per-patch valid masks
   * MapsDataset                 mmap dataset without the zero-padded 2PCF image channel
 """
-import os
-
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
+from C3NN_extensions_modified import NonlinearConv
 
 
 # ---------------------------------------------------------------------------
@@ -41,39 +40,22 @@ def annulus_kernels(filter_size: int) -> torch.Tensor:
     return torch.from_numpy(np.stack([(j == r) for r in range(p + 1)]).astype(np.float64))
 
 
-def escnn_ring_basis(filter_size: int) -> torch.Tensor:
-    """The sampled basis escnn builds for R2Conv(SO(2), trivial -> trivial, kernel_size), [J, k, k].
-
-    Read from src/escnn_ring_basis_k{k}.npy (the `sampled_basis` buffer of a trained model)
-    so that escnn is not needed.  Each basis function has unit L2 norm.
-    """
-    path = os.path.join(_HERE, f"escnn_ring_basis_k{filter_size}.npy")
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"{path} missing: save `conv._basisexpansion.block_expansion_*.sampled_basis` "
-            f"of an escnn R2Conv with kernel_size={filter_size}, reshaped to [J, k, k].")
-    return torch.from_numpy(np.load(path).astype(np.float64))
-
-
 class RingBasisConv(nn.Module):
-    """Isotropic filter bank: filter[f, c] = sum_j weights[f, c, j] * basis[j].
+    """Isotropic filter bank on unit-norm boxcar annuli: filter[f, c] = sum_j weights[f, c, j] * annulus[j].
 
-    Provides the two members of escnn.nn.R2Conv that the C3NN code uses (`weights` with
-    the same flat layout [num_filts * in_channels * J], and `expand_parameters()`).
-    basis: 'escnn' (smooth rings, the classic model), 'annulus' (unit-norm boxcar annuli,
-    the tensor-method filter) or a tensor [J, k, k].
+    The filter of the tensor method.  Provides the two members of escnn.nn.R2Conv that the
+    C3NN code uses: `weights`, with the same flat layout [num_filts * in_channels * J] as
+    escnn's SO(2) trivial -> trivial R2Conv (one weight per ring and channel pair), and
+    `expand_parameters()`.  `basis` may also be a tensor [J, k, k] of other ring functions.
     """
 
-    def __init__(self, in_channels, num_filts, filter_size, basis="escnn"):
+    def __init__(self, in_channels, num_filts, filter_size, basis="annulus"):
         super().__init__()
         if isinstance(basis, str):
-            if basis == "escnn":
-                basis = escnn_ring_basis(filter_size)
-            elif basis == "annulus":
-                basis = annulus_kernels(filter_size)
-                basis = basis / basis.flatten(1).norm(dim=1)[:, None, None]
-            else:
+            if basis != "annulus":
                 raise ValueError(f"unknown basis {basis!r}")
+            basis = annulus_kernels(filter_size)
+            basis = basis / basis.flatten(1).norm(dim=1)[:, None, None]
         self.in_channels, self.num_filts, self.filter_size = in_channels, num_filts, filter_size
         self.register_buffer("basis", basis.float())
         J = basis.shape[0]
@@ -174,8 +156,9 @@ class C3NN_hybrid_highorder_fast(nn.Module):
     loading the padded fifth channel.
     Output: [B, (order - 2) * num_filts + n_2pcf].
 
-    basis: 'escnn' (the classic smooth rings) or 'annulus' (boxcar annuli: the model of
-    the tensor method, whose `corr_conv.conv.weights` can be copied in directly).
+    basis: 'escnn' (the classic model: `corr_conv` is the same NonlinearConv with escnn's
+    R2Conv, so classic state dicts load unchanged) or 'annulus' (boxcar annuli, RingBasisConv:
+    the model of the tensor method, whose `corr_conv.conv.weights` can be loaded directly).
     tile: tile edge in pixels; must divide H and W (16 was 3 % faster than 32 on an A100).
     """
 
@@ -192,8 +175,18 @@ class C3NN_hybrid_highorder_fast(nn.Module):
         self.highorder_dim = (self.order - 2) * self.num_filts
         self.output_dim = self.highorder_dim + n_2pcf
 
-        self.corr_conv = nn.Module()
-        self.corr_conv.conv = RingBasisConv(self.in_channels, self.num_filts, self.filter_size, basis)
+        if basis == "escnn":
+            # only corr_conv.conv.expand_parameters() is used, the convolution itself is done here
+            self.corr_conv = NonlinearConv(self.in_channels, self.num_filts, self.filter_size, self.order)
+            # drop escnn's cached `filter` buffer as its train() does (NonlinearConv keeps the conv in
+            # train mode), so the keys match checkpoints written during training
+            self.corr_conv.conv.train(True)
+        elif basis == "annulus":
+            self.corr_conv = nn.Module()
+            self.corr_conv.conv = RingBasisConv(self.in_channels, self.num_filts, self.filter_size)
+        else:
+            raise ValueError(f"unknown basis {basis!r}")
+        self.basis = basis
 
         # [n_maps, H, W] bool, set via set_valid_masks(); without it all positions are used
         # (the classic full spatial mean).
@@ -203,6 +196,17 @@ class C3NN_hybrid_highorder_fast(nn.Module):
         # Replaced by nn.Identity() inside C3NN_MDN_Compressor, as for the classic backbone.
         self.bn = nn.BatchNorm1d(self.highorder_dim, affine=False, eps=1e-5, dtype=torch.float32)
         self._bn_ready = False
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        if self.basis == "escnn":
+            # escnn's cached expanded filter (present in freshly built models) is never used here
+            state_dict.pop(prefix + "corr_conv.conv.filter", None)
+            # runs of 2026-11-26 replaced escnn by a stand-in that stored the ring basis as a buffer
+            # (same sampled basis to 1.5e-8); same weight layout, escnn's basis buffer is rebuilt
+            if state_dict.pop(prefix + "corr_conv.conv.basis", None) is not None:
+                for k, v in self.corr_conv.conv.state_dict().items():
+                    state_dict.setdefault(prefix + "corr_conv.conv." + k, v)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def set_valid_masks(self, masks: torch.Tensor) -> None:
         """Register per-cutout valid-position masks [n_maps, H, W] (compute_valid_masks)."""
@@ -239,6 +243,20 @@ class C3NN_hybrid_highorder_fast(nn.Module):
             highorder = self.bn(highorder)
         self._bn_ready = True
         return torch.cat((highorder, twopcf.to(highorder.dtype)), dim=1)
+
+
+def classic_backbone(hparams, n_2pcf=17, basis="escnn"):
+    """The unmodified C3NN_hybrid_highorder; basis='annulus' swaps its R2Conv for RingBasisConv.
+
+    Reference implementation for the checks of the fast backbone and the tensor method.
+    """
+    from C3NN_MDN_compressor import C3NN_hybrid_highorder
+    backbone = C3NN_hybrid_highorder(hparams, n_2pcf=n_2pcf)
+    if basis == "annulus":
+        backbone.corr_conv.conv = RingBasisConv(hparams.in_channels, hparams.num_filts, hparams.filter_size)
+    elif basis != "escnn":
+        raise ValueError(f"unknown basis {basis!r}")
+    return backbone
 
 
 # ---------------------------------------------------------------------------

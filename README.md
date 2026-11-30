@@ -41,7 +41,7 @@ Set hyperparameters in [`hyperparameters.py`](hyperparameters.py).
 
 Two alternatives to `train_c3nn_ddp_2nodes.py` with the same compressor (`C3NN_MDN_Compressor`), loss, targets, train/validation split, checkpoint format and output files (`{tag}_compressor.pkl`, `{tag}_nle..._summaries.npy`, `{tag}_nle..._params.npy` for [`train_nle.py`](train_nle.py)). Hyperparameters come from [`hyperparameters.py`](hyperparameters.py); command-line options override them.
 
-1. **Optimised classic backbone** ([`src/C3NN_fast.py`](src/C3NN_fast.py), [`train_classic_fast.py`](train_classic_fast.py)): `C3NN_hybrid_highorder_fast` is a drop-in for `C3NN_hybrid_highorder` (same constructor, `set_valid_masks`, input and filter weights) that convolves only the tiles containing valid anchors. Same features to float rounding; on an A100 about 4x faster per sample with 3x less memory (order 4, 50 filters).
+1. **Optimised classic backbone** ([`src/C3NN_fast.py`](src/C3NN_fast.py), [`train_classic_fast.py`](train_classic_fast.py)): `C3NN_hybrid_highorder_fast` is a drop-in for `C3NN_hybrid_highorder` (same constructor, `set_valid_masks`, input and escnn filters, so checkpoints of either load into the other) that convolves only the tiles containing valid anchors. Same features to float rounding; on an A100 about 4x faster per sample with 3x less memory (order 4, 50 filters).
    ```bash
    torchrun --nproc_per_node=4 train_classic_fast.py [--basis escnn|annulus] [--resume] [--test]
    ```
@@ -53,4 +53,4 @@ Two alternatives to `train_c3nn_ddp_2nodes.py` with the same compressor (`C3NN_M
    ```
    The tensor backbone's weights (`corr_conv.conv.weights`) work unchanged in `C3NN_hybrid_highorder_fast(hparams, basis="annulus")`, so a model trained on Z can also be applied to maps.
 
-`--twopt inferred5|first5` selects the five MOPED 2PCF coefficients (see `src/stage1_utils.py`). Checks: `python -m pytest tests/`; [`benchmark_classic_vs_tensor.py`](benchmark_classic_vs_tensor.py) compares accuracy and speed on the real maps. escnn is optional for all of these (`src/escnn_compat.py`). SLURM scripts for Perlmutter are in [`slurm/`](slurm/).
+`--twopt inferred5|first5` selects the five MOPED 2PCF coefficients (see `src/stage1_utils.py`). Checks: `python -m pytest tests/`; [`benchmark_classic_vs_tensor.py`](benchmark_classic_vs_tensor.py) compares accuracy and speed on the real maps. Like the rest of the repo, these need escnn (on Python 3.13: `lie_learn` from its GitHub repository; `py3nj`, which needs a Fortran compiler, is optional). SLURM scripts for Perlmutter are in [`slurm/`](slurm/).

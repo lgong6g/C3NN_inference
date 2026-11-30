@@ -18,11 +18,8 @@ import torch
 import torch.nn as nn
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-from escnn_compat import classic_backbone, ensure_importable, have_escnn  # noqa: E402
-
-ensure_importable()
 from C3NN_MDN_compressor import compute_valid_masks, mdn_nll_loss  # noqa: E402
-from C3NN_fast import C3NN_hybrid_highorder_fast, MapsDataset  # noqa: E402
+from C3NN_fast import C3NN_hybrid_highorder_fast, MapsDataset, classic_backbone  # noqa: E402
 from hyperparameters import hparams  # noqa: E402
 from ring_tensors import RingTensorBackbone, RingTensorPrecompute  # noqa: E402
 from stage1_utils import N_2PCF, build_compressor, configure_hparams, load_targets, open_maps  # noqa: E402
@@ -83,7 +80,7 @@ def main():
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     res = {"config": vars(args), "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__,
-           "real_escnn": have_escnn(), "vram_gib": torch.cuda.get_device_properties(0).total_memory / 2**30}
+           "vram_gib": torch.cuda.get_device_properties(0).total_memory / 2**30}
     print(res, flush=True)
     torch.backends.cudnn.benchmark = True
 

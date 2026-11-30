@@ -25,11 +25,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-from escnn_compat import classic_backbone, ensure_importable  # noqa: E402
-
-ensure_importable()
 from C3NN_MDN_compressor import compute_valid_masks  # noqa: E402
-from C3NN_fast import annulus_kernels  # noqa: E402
+from C3NN_fast import annulus_kernels, classic_backbone  # noqa: E402
 from hyperparameters import hparams  # noqa: E402
 from ring_tensors import RingTensorBackbone, RingTensorPrecompute  # noqa: E402
 from stage1_utils import DATA, MAP_FILES, configure_hparams, open_maps  # noqa: E402

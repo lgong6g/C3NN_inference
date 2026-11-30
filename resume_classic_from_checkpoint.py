@@ -3,10 +3,8 @@
 `train_c3nn_ddp` from the old script is called as is (classic backbone, HybridMmapDataset,
 TF32, SyncBatchNorm, its own checkpointing and early stopping).  Only these things are
 done around it, because the old `__main__` cannot run under another account:
-  * escnn is not installed: the backbone's R2Conv is replaced by RingBasisConv, which
-    expands the same sampled basis (escnn_compat.classic_backbone);
   * checkpoints go to $PSCRATCH instead of the collaborator's directory; the start
-    checkpoint is copied there with the escnn buffer renamed (--prepare);
+    checkpoint is copied there unchanged (--prepare);
   * the validation NLL of every epoch is logged (the old loop prints every 10th);
   * the 2PCF input is the one the continued run was trained with (the five coefficients
     w.r.t. the inferred parameters), not the first five of 17 that load_partitioned_mmap
@@ -29,35 +27,15 @@ import torch
 import torch.distributed as dist
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-from escnn_compat import classic_backbone, ensure_importable  # noqa: E402
-
-REAL_ESCNN = ensure_importable()
 import train_c3nn_ddp_2nodes as old  # noqa: E402
 from hyperparameters import hparams  # noqa: E402
 from stage1_utils import DATA, MAP_FILES, TWOPT_FILES, configure_hparams  # noqa: E402
-
-BASIS_KEY = "backbone.corr_conv.conv.basis"
-
-
-def convert_state(sd):
-    """State dict of a model built with escnn's R2Conv -> the same model with RingBasisConv."""
-    out = {}
-    for k, v in sd.items():
-        if "_basisexpansion" in k:
-            if k.endswith("sampled_basis"):
-                J = v.shape[0]
-                s = int(round(v.shape[-1] ** 0.5))
-                out[BASIS_KEY] = v.reshape(J, s, s).clone()
-        else:
-            out[k] = v
-    return out
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=os.path.join(os.environ.get("PSCRATCH", "."), "C3NN", "tensor_method", "runs",
                                                   "classic_oldscript_resumed_order4_filters50_size15_outdim10_bs8x8"))
-    ap.add_argument("--prepare", action="store_true", help="copy --from-ckpt into --out (converted), then exit")
+    ap.add_argument("--prepare", action="store_true", help="copy --from-ckpt into --out, then exit")
     ap.add_argument("--from-ckpt", default=None)
     ap.add_argument("--filter-size", type=int, default=15)
     ap.add_argument("--order", type=int, default=4)
@@ -77,10 +55,6 @@ def main():
             print("checkpoints already present in", ckpt_dir, "- nothing to prepare")
             return
         ck = torch.load(args.from_ckpt, map_location="cpu", weights_only=True)
-        if not REAL_ESCNN:
-            ck["model_state_dict"] = convert_state(ck["model_state_dict"])
-            if ck.get("best_state") is not None:
-                ck["best_state"] = convert_state(ck["best_state"])
         dst = os.path.join(ckpt_dir, os.path.basename(args.from_ckpt))
         torch.save(ck, dst)
         with open(f"{args.out}/start.json", "w") as f:
@@ -109,9 +83,6 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cuda.matmul.allow_tf32 = True
 
-    if not REAL_ESCNN:
-        old.C3NN_hybrid_highorder = lambda hp, n_2pcf: classic_backbone(hp, n_2pcf, "escnn")
-
     hist_path = f"{args.out}/history.json"
     hist = json.load(open(hist_path))["history"] if os.path.exists(hist_path) else []
 
@@ -132,7 +103,7 @@ def main():
             print(f"epoch {epoch:4d} | val NLL {float(metrics):.4f} | {hist[-1]['t_epoch_s']:.0f} s "
                   f"(first epoch after a start includes start-up)", flush=True)
             with open(hist_path + ".tmp", "w") as f:
-                json.dump({"args": vars(args), "world_size": world, "real_escnn": REAL_ESCNN,
+                json.dump({"args": vars(args), "world_size": world,
                            "best_val_nll": min(h["val_nll"] for h in hist), "history": hist}, f, indent=1)
             os.replace(hist_path + ".tmp", hist_path)
 
@@ -146,7 +117,7 @@ def main():
     if args.limit:
         maps, params, twopt = maps[:args.limit], params[:args.limit], twopt[:args.limit]
     if rank == 0:
-        print(f"old training loop, {world} GPUs x batch {args.batch_size}, real escnn: {REAL_ESCNN}, "
+        print(f"old training loop, {world} GPUs x batch {args.batch_size}, "
               f"checkpoints in {ckpt_dir}", flush=True)
     module, best = old.train_c3nn_ddp(
         rank=rank, local_rank=local_rank, world_size=world, hparams=hp, maps_mmap=maps,

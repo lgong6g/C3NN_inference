@@ -42,9 +42,6 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler, Subset
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-from escnn_compat import ensure_importable  # noqa: E402
-
-ensure_importable()
 from C3NN_MDN_compressor import compute_valid_masks, mdn_nll_loss  # noqa: E402
 from C3NN_fast import C3NN_hybrid_highorder_fast, MapsDataset  # noqa: E402
 from hyperparameters import hparams  # noqa: E402
