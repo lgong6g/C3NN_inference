@@ -36,7 +36,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src
 from C3NN_MDN_compressor import mdn_nll_loss  # noqa: E402
 from hyperparameters import hparams  # noqa: E402
 from precompute_ring_tensors import default_z_dir  # noqa: E402
-from ring_tensors import MAX_ORDER, RingTensorBackbone, load_patch_mean  # noqa: E402
+from ring_tensors import MAX_ORDER, RingTensorBackbone, load_patch_mean, to_device_chunked  # noqa: E402
 from stage1_utils import (N_2PCF, TWOPT_FILES, build_compressor, configure_hparams, load_checkpoint,  # noqa: E402
                           load_targets, mode_suffix, save_checkpoint)
 
@@ -61,24 +61,27 @@ def train_tensor(
     compression_mode: str = "separate",
     batch_size: int = 64,
     device: str = "cuda",
+    lr_patience: int = 20,
 ):
     """Train RingTensorBackbone + MDN-VMIM compressor (arguments as train_c3nn_ddp_2nodes.train_c3nn_ddp).
 
     ring_tensors: [Z_3, ..., Z_order], each [N, U_n] averaged over patches (load_patch_mean).
+    lr_patience: ReduceLROnPlateau patience (20 in train_c3nn_ddp; the LR is only ever reduced
+    if it is smaller than early_stop_patience).
     Returns (compressor with the best weights, frozen, on CPU; best validation NLL; history).
     """
     device = torch.device(device)
     N = len(training_parameters)
     n_val = max(1, int(0.2 * N))
     n_tr = N - n_val
-    Z = [torch.as_tensor(np.ascontiguousarray(z[:N]), dtype=torch.float32, device=device) for z in ring_tensors]
+    Z = [to_device_chunked(z[:N], device) for z in ring_tensors]
     theta = torch.as_tensor(training_parameters, dtype=torch.float32, device=device)
     c2 = torch.as_tensor(training_2pt, dtype=torch.float32, device=device)
 
     backbone = RingTensorBackbone(hparams, n_2pcf=N_2PCF)
     compressor = build_compressor(backbone, hparams, theta.shape[1], n_components, compression_mode).to(device)
     optimizer = optim.Adam(compressor.parameters(), lr=hparams.learning_rate)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=20)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=lr_patience)
 
     start_epoch, best_val_loss, best_state, patience_ctr, history = 0, float("inf"), None, 0, []
     if resume:
@@ -192,9 +195,13 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--max-epochs", type=int, default=300)
     parser.add_argument("--patience", type=int, default=10, help="early-stopping patience in epochs")
+    parser.add_argument("--lr-patience", type=int, default=20,
+                        help="ReduceLROnPlateau patience in epochs (halves the LR; only acts if < --patience)")
     parser.add_argument("--checkpoint-every", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1750)
-    parser.add_argument("--z-dir", default=None, help="ring tensors (default: precompute_ring_tensors.py's)")
+    parser.add_argument("--z-dir", nargs="+", default=None,
+                        help="precompute directories, searched in order (default: the fs{filter size}_order4 and "
+                             "_order5 directories of precompute_ring_tensors.py)")
     parser.add_argument("--model-dir", default=os.path.join(os.environ.get("PSCRATCH", "."), "C3NN", "tensor_method",
                                                             "C3NN_Models"))
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -208,10 +215,10 @@ if __name__ == "__main__":
     random.seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = False     # the contraction needs full float32
 
-    z_dir = args.z_dir or default_z_dir(hp.filter_size, MAX_ORDER)
+    z_dir = args.z_dir or [default_z_dir(hp.filter_size, 4), default_z_dir(hp.filter_size, 5)]
     model_dir = os.path.join(args.model_dir, "codetesting") if args.test else args.model_dir
-    tag = f"{hp.name_model()}_outdim_{hp.out_dim}_bs_{args.batch_size}_seed_{args.seed}_2pcf_{args.twopt}" \
-          f"_tensor_stage1"
+    tag = f"{hp.name_model()}_outdim_{hp.out_dim}_bs_{args.batch_size}_pat_{args.patience}_lrpat_{args.lr_patience}" \
+          f"_seed_{args.seed}_2pcf_{args.twopt}_tensor_stage1"
     suffix = mode_suffix(args.compression_mode)
     checkpoint_dir = os.path.join(model_dir, "checkpoints", tag + suffix)
     limit = 3200 if args.test else None
@@ -243,6 +250,7 @@ if __name__ == "__main__":
         compression_mode=args.compression_mode,
         batch_size=args.batch_size,
         device=args.device,
+        lr_patience=args.lr_patience,
     )
     del c3nn_Z
 

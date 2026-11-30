@@ -29,7 +29,7 @@ from stage1_utils import build_compressor, configure_hparams  # noqa: E402
 
 D = torch.float64
 N2 = 5
-CASES = [(15, 4, 5), (7, 4, 3), (7, 3, 4)]      # filter size, order, filters
+CASES = [(15, 4, 5), (7, 4, 3), (7, 3, 4), (7, 5, 3), (15, 5, 2)]      # filter size, order, filters
 
 
 def make(fs, order, n_filts, C=4, H=64, n_maps=3, B=2, seed=1):
@@ -121,6 +121,20 @@ def test_tensor_equals_classic_annulus(fs, order, n_filts):
         full = cb.corr_conv(maps.flatten(0, 1)).unflatten(0, maps.shape[:2])
         cm = torch.stack([full[:, m][:, :, valid[m]].mean(-1) for m in range(maps.shape[1])], 1).mean(1)
         assert rel(tb1.features(Z), cm) < 1e-12
+
+
+def test_partial_orders_match_full_precompute():
+    """Computing only Z_5 (as for the order-5 precompute) gives the same Z_5 as computing all orders."""
+    hp, maps, valid, _ = make(7, 5, 2)
+    full = RingTensorPrecompute(valid, 7, order=5, chunk=1000)(maps)
+    only5 = RingTensorPrecompute(valid, 7, orders=[5], chunk=333)(maps)
+    assert len(only5) == 1 and rel(only5[0], full[4]) < 1e-13
+
+
+def test_newton_coefficients():
+    from ring_tensors import integer_partitions, newton_coefficient
+    assert [newton_coefficient(l) * 24 for l in integer_partitions(4)] == [-6, 8, 3, -6, 1]
+    assert abs(sum(newton_coefficient(l) for l in integer_partitions(5) if l == (1,) * 5) - 1 / 120) < 1e-15
 
 
 def test_tensor_weights_transfer_to_maps():

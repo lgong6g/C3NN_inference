@@ -80,6 +80,7 @@ def train_c3nn_fast_ddp(
     seed: int = 1750,
     stop_after_s: float | None = None,
     history_path: str | None = None,
+    lr_patience: int = 20,
 ):
     """Train C3NN_hybrid_highorder_fast + MDN-VMIM compressor with DDP.
 
@@ -116,7 +117,7 @@ def train_c3nn_fast_ddp(
         compressor = nn.SyncBatchNorm.convert_sync_batchnorm(compressor)
     compressor_ddp = DDP(compressor, device_ids=[local_rank] if cuda else None)
     optimizer = optim.Adam(compressor_ddp.parameters(), lr=hparams.learning_rate)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=20)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=lr_patience)
 
     start_epoch, best_val_loss, best_state, patience_ctr, history = 0, float("inf"), None, 0, []
     if resume:
@@ -283,6 +284,8 @@ if __name__ == "__main__":
                                                             "(faster; C3/C4 features only accurate to ~1e-3)")
     parser.add_argument("--max-epochs", type=int, default=300)
     parser.add_argument("--patience", type=int, default=10, help="early-stopping patience in epochs")
+    parser.add_argument("--lr-patience", type=int, default=20,
+                        help="ReduceLROnPlateau patience in epochs (halves the LR; only acts if < --patience)")
     parser.add_argument("--checkpoint-every", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1750)
     parser.add_argument("--workers", type=int, default=12, help="data-loader workers per GPU")
@@ -316,7 +319,8 @@ if __name__ == "__main__":
     torch.backends.cuda.matmul.allow_tf32 = args.tf32
 
     model_dir = os.path.join(args.model_dir, "codetesting") if args.test else args.model_dir
-    tag = f"{hp.name_model()}_outdim_{hp.out_dim}_bs_{world_size}x{hp.c3nn_batch_size}_seed_{args.seed}" \
+    tag = f"{hp.name_model()}_outdim_{hp.out_dim}_bs_{world_size}x{hp.c3nn_batch_size}_pat_{args.patience}" \
+          f"_lrpat_{args.lr_patience}_seed_{args.seed}" \
           f"_2pcf_{args.twopt}{'_tf32' if args.tf32 else ''}_fast_{args.basis}_c3nn_stage1"
     suffix = mode_suffix(args.compression_mode)
     checkpoint_dir = os.path.join(model_dir, "checkpoints", tag + suffix)
@@ -356,6 +360,7 @@ if __name__ == "__main__":
         seed=args.seed,
         stop_after_s=args.stop_after_s,
         history_path=os.path.join(model_dir, f"{tag}{suffix}_history.json"),
+        lr_patience=args.lr_patience,
     )
     if not finished:
         if rank == 0 and args.resume_marker:
